@@ -1,51 +1,71 @@
 const express = require('express');
 const router = express.Router();
-const multer = require('multer');
 const path = require('path');
+const { protect } = require('../middleware/auth');
+const { sanitizeInput } = require('../middleware/validation');
+const upload = require('../middleware/uploadMiddleware');
+const { handleMulterError } = require('../middleware/uploadMiddleware');
 
-// Storage config
-const storage = multer.diskStorage({
-  destination(req, file, cb) {
-    cb(null, 'uploads/');
-  },
-  filename(req, file, cb) {
-    cb(
-      null,
-      `${file.fieldname}-${Date.now()}${path.extname(file.originalname)}`
-    );
-  },
-});
+// Apply input sanitization
+router.use(sanitizeInput);
 
-// Check file type
-function checkFileType(file, cb) {
-  const filetypes = /jpg|jpeg|png|webp/;
-  const extname = filetypes.test(
-    path.extname(file.originalname).toLowerCase()
-  );
-  const mimetype = filetypes.test(file.mimetype);
-
-  if (extname && mimetype) {
-    cb(null, true);
-  } else {
-    cb(new Error('Images only!'));
-  }
-}
-
-const upload = multer({
-  storage,
-  fileFilter: function (req, file, cb) {
-    checkFileType(file, cb);
-  },
-});
-
-// @desc    Upload image
+// @desc    Upload single image
 // @route   POST /api/upload
-// @access  Public (nanti bisa dibuat Private)
-router.post('/', upload.single('image'), (req, res) => {
-  res.status(201).json({
-    success: true,
-    message: 'Upload berhasil',
-    image: `/${req.file.path}`,
+// @access  Private
+router.post('/', protect, (req, res, next) => {
+  upload.single('image')(req, res, (err) => {
+    handleMulterError(err, req, res, () => {
+      if (!req.file) {
+        return res.status(400).json({
+          success: false,
+          message: 'No file uploaded'
+        });
+      }
+
+      res.status(201).json({
+        success: true,
+        message: 'File uploaded successfully',
+        data: {
+          filename: req.file.filename,
+          originalName: req.file.originalname,
+          size: req.file.size,
+          mimetype: req.file.mimetype,
+          path: `/${req.file.path}`,
+          url: `/uploads/${req.file.filename}`
+        }
+      });
+    });
+  });
+});
+
+// @desc    Upload multiple images
+// @route   POST /api/upload/multiple
+// @access  Private
+router.post('/multiple', protect, (req, res, next) => {
+  upload.array('images', 5)(req, res, (err) => {
+    handleMulterError(err, req, res, () => {
+      if (!req.files || req.files.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'No files uploaded'
+        });
+      }
+
+      const uploadedFiles = req.files.map(file => ({
+        filename: file.filename,
+        originalName: file.originalname,
+        size: file.size,
+        mimetype: file.mimetype,
+        path: `/${file.path}`,
+        url: `/uploads/${file.filename}`
+      }));
+
+      res.status(201).json({
+        success: true,
+        message: `${req.files.length} files uploaded successfully`,
+        data: uploadedFiles
+      });
+    });
   });
 });
 
