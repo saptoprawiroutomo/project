@@ -187,6 +187,42 @@ const orderSchema = mongoose.Schema(
       min: 0
     },
 
+    // Promotion tracking
+    couponCode: {
+      type: String,
+      uppercase: true
+    },
+    appliedDiscounts: {
+      flashSale: {
+        totalDiscount: { type: Number, default: 0 },
+        appliedSales: [{
+          flashSaleId: { type: mongoose.Schema.Types.ObjectId, ref: 'FlashSale' },
+          productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product' },
+          originalPrice: Number,
+          salePrice: Number,
+          discount: Number
+        }]
+      },
+      rules: {
+        totalDiscount: { type: Number, default: 0 },
+        appliedRules: [{
+          ruleId: { type: mongoose.Schema.Types.ObjectId, ref: 'PricingRule' },
+          name: String,
+          type: String,
+          discount: Number
+        }]
+      },
+      coupon: {
+        discount: { type: Number, default: 0 },
+        coupon: {
+          id: { type: mongoose.Schema.Types.ObjectId, ref: 'Coupon' },
+          code: String,
+          type: String,
+          value: Number
+        }
+      }
+    },
+
     // Payment tracking
     paymentId: {
       type: mongoose.Schema.Types.ObjectId,

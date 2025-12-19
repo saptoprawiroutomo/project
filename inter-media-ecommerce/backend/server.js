@@ -19,6 +19,12 @@ const {
   securityLogger 
 } = require('./src/middleware/security');
 
+// Scheduled tasks
+const ScheduledTaskService = require('./src/services/scheduledTasks');
+
+// Analytics indexes
+const { createAnalyticsIndexes } = require('./src/config/analyticsIndexes');
+
 // Error handling middleware
 const { errorHandler, notFound } = require('./src/middleware/errorHandler');
 
@@ -113,6 +119,8 @@ const orderRoutes = require('./src/routes/orderRoutes');
 const paymentRoutes = require('./src/routes/paymentRoutes');
 const inventoryRoutes = require('./src/routes/inventoryRoutes');
 const shippingRoutes = require('./src/routes/shippingRoutes');
+const promotionRoutes = require('./src/routes/promotionRoutes');
+const analyticsRoutes = require('./src/routes/analyticsRoutes');
 const uploadRoutes = require('./src/routes/uploadRoutes');
 const userRoutes = require('./src/routes/userRoutes');
 const adminRoutes = require('./src/routes/adminRoutes');
@@ -124,6 +132,8 @@ app.use('/api/orders', orderRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/inventory', inventoryRoutes);
 app.use('/api/shipping', shippingRoutes);
+app.use('/api/promotions', promotionRoutes);
+app.use('/api/analytics', analyticsRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/admin', adminRoutes);
@@ -263,4 +273,10 @@ const server = app.listen(PORT, () => {
   if (process.env.NODE_ENV === 'development') {
     logger.info(`🔧 Security test endpoint: http://localhost:${PORT}/security-test`);
   }
+
+  // Initialize scheduled tasks for promotions
+  ScheduledTaskService.initializeScheduledTasks();
+  
+  // Create analytics indexes for better performance
+  createAnalyticsIndexes();
 });

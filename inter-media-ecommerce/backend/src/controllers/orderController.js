@@ -4,6 +4,7 @@ const Payment = require('../models/Payment');
 const Product = require('../models/Product');
 const inventoryService = require('../services/inventoryService');
 const shippingService = require('../services/shippingService');
+const pricingService = require('../services/pricingService');
 const { logger } = require('../utils/logger');
 
 // @desc    Create new order
@@ -14,10 +15,7 @@ const addOrderItems = asyncHandler(async (req, res) => {
     orderItems,
     shippingAddress,
     paymentMethod,
-    itemsPrice,
-    taxPrice,
-    shippingPrice,
-    totalPrice,
+    couponCode,
     customerNotes
   } = req.body;
 
@@ -71,24 +69,30 @@ const addOrderItems = asyncHandler(async (req, res) => {
     sellerData.subtotal += enrichedItem.price * enrichedItem.qty;
   });
 
-  // Validate total price calculation
-  const calculatedItemsPrice = enrichedOrderItems.reduce(
-    (acc, item) => acc + item.price * item.qty,
-    0
-  );
+  // Calculate pricing with promotions using pricing service
+  const orderData = {
+    items: enrichedOrderItems.map(item => ({
+      productId: item.product,
+      quantity: item.qty,
+      price: item.price,
+      category: item.category // Add if available
+    })),
+    userId: req.user._id,
+    couponCode,
+    shippingCost: 0 // Will be calculated by shipping service
+  };
 
-  if (Math.abs(calculatedItemsPrice - (itemsPrice || calculatedItemsPrice)) > 0.01) {
+  // Anti-abuse validation
+  const abuseCheck = await pricingService.validateOrderForAbuse(orderData, req.user._id);
+  if (!abuseCheck.valid) {
     res.status(400);
-    throw new Error('Items price calculation mismatch');
+    throw new Error(`Order validation failed: ${abuseCheck.violations.map(v => v.message).join(', ')}`);
   }
 
-  const calculatedTotal = (itemsPrice || calculatedItemsPrice) + taxPrice + shippingPrice;
-  if (Math.abs(calculatedTotal - totalPrice) > 0.01) {
-    res.status(400);
-    throw new Error('Total price calculation mismatch');
-  }
+  // Calculate final pricing
+  const pricing = await pricingService.calculateOrderPricing(orderData);
 
-  // Create order
+  // Create order with calculated pricing
   const order = new Order({
     user: req.user._id,
     orderItems: enrichedOrderItems,
@@ -104,10 +108,17 @@ const addOrderItems = asyncHandler(async (req, res) => {
       notes: shippingAddress.notes
     },
     paymentMethod,
-    itemsPrice: itemsPrice || calculatedItemsPrice,
-    taxPrice,
-    shippingPrice,
-    totalPrice,
+    itemsPrice: pricing.subtotal,
+    taxPrice: 0, // Add tax calculation if needed
+    shippingPrice: pricing.shippingCost,
+    totalPrice: pricing.total,
+    discountAmount: pricing.totalDiscount,
+    couponCode: couponCode,
+    appliedDiscounts: {
+      flashSale: pricing.discounts.flashSale,
+      rules: pricing.discounts.rules,
+      coupon: pricing.discounts.coupon
+    },
     customerNotes,
     sellers: Array.from(sellers.values()),
     status: 'created'
@@ -131,18 +142,32 @@ const addOrderItems = asyncHandler(async (req, res) => {
     throw new Error(`Failed to reserve inventory: ${error.message}`);
   }
 
+  // Record discount usage
+  try {
+    await pricingService.recordDiscountUsage(orderData, pricing.discounts, createdOrder._id);
+  } catch (error) {
+    logger.warn('Failed to record discount usage', {
+      orderId: createdOrder._id,
+      error: error.message
+    });
+  }
+
   logger.info('Order created successfully', {
     orderId: createdOrder._id,
     orderNumber: createdOrder.orderNumber,
     userId: req.user._id,
     totalPrice: createdOrder.totalPrice,
+    discountAmount: pricing.totalDiscount,
     itemCount: enrichedOrderItems.length
   });
 
   res.status(201).json({
     success: true,
     message: 'Order created successfully',
-    data: createdOrder
+    data: {
+      ...createdOrder.toObject(),
+      pricingBreakdown: pricing.breakdown
+    }
   });
 });
 
