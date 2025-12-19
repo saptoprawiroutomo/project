@@ -2,6 +2,8 @@ const asyncHandler = require('express-async-handler');
 const Order = require('../models/Order');
 const Payment = require('../models/Payment');
 const Product = require('../models/Product');
+const inventoryService = require('../services/inventoryService');
+const shippingService = require('../services/shippingService');
 const { logger } = require('../utils/logger');
 
 // @desc    Create new order
@@ -113,20 +115,15 @@ const addOrderItems = asyncHandler(async (req, res) => {
 
   const createdOrder = await order.save();
 
-  // Reserve inventory for order items
+  // Reserve inventory for order items using inventory service
   try {
-    for (const item of enrichedOrderItems) {
-      await Product.findByIdAndUpdate(
-        item.product,
-        { $inc: { countInStock: -item.qty } },
-        { new: true }
-      );
-    }
+    const reservationExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+    await inventoryService.bulkReserveStock(enrichedOrderItems, createdOrder._id, reservationExpiry);
   } catch (error) {
     // Rollback order creation if inventory reservation fails
     await Order.findByIdAndDelete(createdOrder._id);
     res.status(500);
-    throw new Error('Failed to reserve inventory');
+    throw new Error(`Failed to reserve inventory: ${error.message}`);
   }
 
   logger.info('Order created successfully', {
@@ -449,12 +446,14 @@ const cancelOrder = asyncHandler(async (req, res) => {
     }
   }
 
-  // Restore inventory
-  for (const item of order.orderItems) {
-    await Product.findByIdAndUpdate(
-      item.product,
-      { $inc: { countInStock: item.qty } }
-    );
+  // Release inventory reservations using inventory service
+  try {
+    await inventoryService.bulkReleaseReservations(order.orderItems, order._id);
+  } catch (error) {
+    logger.warn('Failed to release inventory reservations during cancellation', {
+      orderId: order._id,
+      error: error.message
+    });
   }
 
   // Update order status
@@ -567,6 +566,152 @@ const updateOrderToPaid = asyncHandler(async (req, res) => {
   });
 });
 
+// @desc    Create shipping for order
+// @route   POST /api/orders/:id/shipping
+// @access  Private/Seller
+const createOrderShipping = asyncHandler(async (req, res) => {
+  const { carrier, service, estimatedPickup } = req.body;
+
+  const order = await Order.findById(req.params.id);
+
+  if (!order) {
+    res.status(404);
+    throw new Error('Order not found');
+  }
+
+  // Check if user is seller for this order or admin
+  const canCreateShipping = 
+    req.user.role === 'admin' ||
+    (req.user.role === 'seller' && order.sellers.some(s => s.sellerId.toString() === req.user._id.toString()));
+
+  if (!canCreateShipping) {
+    res.status(403);
+    throw new Error('Not authorized to create shipping for this order');
+  }
+
+  // Check if order can be shipped
+  if (!['confirmed', 'processing'].includes(order.status)) {
+    res.status(400);
+    throw new Error(`Cannot create shipping for order with status: ${order.status}`);
+  }
+
+  try {
+    // Create shipping using shipping service
+    const shipping = await shippingService.createShipping(order._id, {
+      carrier,
+      service,
+      estimatedPickup: estimatedPickup ? new Date(estimatedPickup) : undefined
+    });
+
+    // Update order status to processing if not already
+    if (order.status === 'confirmed') {
+      order.changeStatus('processing', req.user._id, 'Shipping created');
+      await order.save();
+    }
+
+    logger.info('Shipping created for order', {
+      orderId: order._id,
+      shippingId: shipping._id,
+      trackingNumber: shipping.trackingNumber,
+      carrier: shipping.carrier
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Shipping created successfully',
+      data: {
+        shippingId: shipping._id,
+        trackingNumber: shipping.trackingNumber,
+        carrier: shipping.carrier,
+        service: shipping.service,
+        estimatedDelivery: shipping.estimatedDelivery,
+        cost: shipping.cost.totalCost
+      }
+    });
+
+  } catch (error) {
+    logger.error('Failed to create shipping for order', {
+      orderId: order._id,
+      error: error.message
+    });
+
+    res.status(500);
+    throw new Error(`Failed to create shipping: ${error.message}`);
+  }
+});
+
+// @desc    Get shipping rates for order
+// @route   GET /api/orders/:id/shipping-rates
+// @access  Private
+const getOrderShippingRates = asyncHandler(async (req, res) => {
+  const { weight } = req.query;
+
+  const order = await Order.findById(req.params.id)
+    .populate('orderItems.seller', 'address');
+
+  if (!order) {
+    res.status(404);
+    throw new Error('Order not found');
+  }
+
+  // Check if user owns the order or is seller/admin
+  const canViewRates = 
+    order.user.toString() === req.user._id.toString() ||
+    req.user.role === 'admin' ||
+    (req.user.role === 'seller' && order.sellers.some(s => s.sellerId.toString() === req.user._id.toString()));
+
+  if (!canViewRates) {
+    res.status(403);
+    throw new Error('Not authorized to view shipping rates for this order');
+  }
+
+  try {
+    // Get seller address (first seller for now)
+    const seller = order.orderItems[0].seller;
+    const origin = {
+      city: seller.address?.city || '',
+      province: seller.address?.province || '',
+      postalCode: seller.address?.postalCode || ''
+    };
+
+    const destination = {
+      city: order.shippingAddress.city,
+      province: order.shippingAddress.province || '',
+      postalCode: order.shippingAddress.postalCode
+    };
+
+    // Calculate package weight (use provided weight or estimate)
+    const packageWeight = weight ? parseFloat(weight) : order.orderItems.length * 0.5; // 500g per item default
+
+    // Get shipping rates
+    const rates = await shippingService.calculateShippingRates(
+      origin,
+      destination,
+      packageWeight,
+      order.totalPrice
+    );
+
+    res.json({
+      success: true,
+      data: {
+        origin,
+        destination,
+        weight: packageWeight,
+        rates
+      }
+    });
+
+  } catch (error) {
+    logger.error('Failed to get shipping rates', {
+      orderId: order._id,
+      error: error.message
+    });
+
+    res.status(500);
+    throw new Error(`Failed to get shipping rates: ${error.message}`);
+  }
+});
+
 module.exports = {
   addOrderItems,
   getOrderById,
@@ -576,5 +721,7 @@ module.exports = {
   getSellerOrders,
   cancelOrder,
   requestRefund,
-  updateOrderToPaid // Keep for backward compatibility
+  updateOrderToPaid, // Keep for backward compatibility
+  createOrderShipping,
+  getOrderShippingRates
 };
