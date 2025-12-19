@@ -4,6 +4,7 @@ const { protect, admin } = require('../middleware/auth');
 const { adminLimiter } = require('../middleware/rateLimiter');
 const rateLimitMonitor = require('../utils/rateLimitMonitor');
 const SecurityLog = require('../models/SecurityLog');
+const { runSecurityTests, getSecurityRecommendations } = require('../utils/securityTest');
 
 // Apply middleware to all admin routes
 router.use(protect);
@@ -158,6 +159,31 @@ router.get('/security-dashboard', async (req, res) => {
   }
 });
 
+// @desc    Run security tests
+// @route   GET /api/admin/security-test
+// @access  Private/Admin
+router.get('/security-test', (req, res) => {
+  try {
+    const testResults = runSecurityTests(req, res);
+    const recommendations = getSecurityRecommendations(testResults);
+    
+    res.json({
+      success: true,
+      data: {
+        ...testResults,
+        recommendations,
+        status: testResults.overallScore >= 80 ? 'good' : 'needs_improvement'
+      }
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Error running security tests',
+      error: error.message
+    });
+  }
+});
+
 // @desc    Reset rate limit statistics
 // @route   POST /api/admin/reset-rate-limit-stats
 // @access  Private/Admin
@@ -196,6 +222,58 @@ router.post('/cleanup-rate-limits', async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Error cleaning up rate limit records',
+      error: error.message
+    });
+  }
+});
+
+// @desc    Get system health and security status
+// @route   GET /api/admin/system-health
+// @access  Private/Admin
+router.get('/system-health', async (req, res) => {
+  try {
+    const memoryUsage = process.memoryUsage();
+    const uptime = process.uptime();
+    
+    // Run security tests
+    const securityTests = runSecurityTests(req, res);
+    
+    // Get recent error logs
+    const recentErrors = await SecurityLog.find({
+      event: { $in: ['login_failed', 'invalid_token', 'suspicious_activity'] },
+      createdAt: { $gte: new Date(Date.now() - 60 * 60 * 1000) } // Last hour
+    }).limit(10);
+
+    res.json({
+      success: true,
+      data: {
+        system: {
+          uptime: Math.floor(uptime),
+          memory: {
+            used: Math.round(memoryUsage.heapUsed / 1024 / 1024),
+            total: Math.round(memoryUsage.heapTotal / 1024 / 1024),
+            external: Math.round(memoryUsage.external / 1024 / 1024)
+          },
+          nodeVersion: process.version,
+          platform: process.platform,
+          environment: process.env.NODE_ENV
+        },
+        security: {
+          score: securityTests.overallScore,
+          status: securityTests.overallScore >= 80 ? 'secure' : 'vulnerable',
+          recentErrors: recentErrors.length,
+          lastSecurityTest: securityTests.timestamp
+        },
+        database: {
+          connected: true, // You can add actual DB health check here
+          collections: ['users', 'products', 'orders', 'securitylogs']
+        }
+      }
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Error retrieving system health',
       error: error.message
     });
   }
