@@ -3,16 +3,19 @@ const router = express.Router();
 const path = require('path');
 const { protect } = require('../middleware/auth');
 const { sanitizeInput } = require('../middleware/validation');
+const { uploadLimiter } = require('../middleware/rateLimiter');
 const upload = require('../middleware/uploadMiddleware');
 const { handleMulterError } = require('../middleware/uploadMiddleware');
 
-// Apply input sanitization
+// Apply input sanitization and upload rate limiting
 router.use(sanitizeInput);
+router.use(protect);
+router.use(uploadLimiter); // Apply upload rate limiting to all upload routes
 
 // @desc    Upload single image
 // @route   POST /api/upload
 // @access  Private
-router.post('/', protect, (req, res, next) => {
+router.post('/', (req, res, next) => {
   upload.single('image')(req, res, (err) => {
     handleMulterError(err, req, res, () => {
       if (!req.file) {
@@ -41,7 +44,7 @@ router.post('/', protect, (req, res, next) => {
 // @desc    Upload multiple images
 // @route   POST /api/upload/multiple
 // @access  Private
-router.post('/multiple', protect, (req, res, next) => {
+router.post('/multiple', (req, res, next) => {
   upload.array('images', 5)(req, res, (err) => {
     handleMulterError(err, req, res, () => {
       if (!req.files || req.files.length === 0) {

@@ -14,6 +14,12 @@ const {
 const { protect } = require('../middleware/auth');
 const { validate, sanitizeInput } = require('../middleware/validation');
 const {
+  authLimiter,
+  sensitiveOperationsLimiter,
+  loginBruteForceProtection,
+  apiLimiter
+} = require('../middleware/rateLimiter');
+const {
   registerSchema,
   loginSchema,
   updateProfileSchema,
@@ -27,23 +33,56 @@ const {
 // Apply input sanitization to all routes
 router.use(sanitizeInput);
 
-// Public routes
-router.post('/register', validate(registerSchema), registerUser);
-router.post('/login', validate(loginSchema), loginUser);
-router.post('/refresh-token', validate(refreshTokenSchema), refreshToken);
-router.post('/forgot-password', validate(forgotPasswordSchema), forgotPassword);
+// Public routes with rate limiting
+router.post('/register', 
+  authLimiter,
+  validate(registerSchema), 
+  registerUser
+);
+
+router.post('/login', 
+  loginBruteForceProtection,
+  authLimiter,
+  validate(loginSchema), 
+  loginUser
+);
+
+router.post('/refresh-token', 
+  authLimiter,
+  validate(refreshTokenSchema), 
+  refreshToken
+);
+
+router.post('/forgot-password', 
+  sensitiveOperationsLimiter,
+  validate(forgotPasswordSchema), 
+  forgotPassword
+);
+
 router.put('/reset-password/:token', 
+  sensitiveOperationsLimiter,
   validate(resetTokenParamSchema, 'params'),
   validate(resetPasswordSchema),
   resetPassword
 );
 
-// Protected routes
+// Protected routes with API rate limiting
 router.use(protect); // All routes after this middleware are protected
+router.use(apiLimiter); // Apply API rate limiting to protected routes
 
 router.post('/logout', logout);
+
 router.get('/profile', getUserProfile);
-router.put('/profile', validate(updateProfileSchema), updateProfile);
-router.put('/change-password', validate(changePasswordSchema), changePassword);
+
+router.put('/profile', 
+  validate(updateProfileSchema), 
+  updateProfile
+);
+
+router.put('/change-password', 
+  sensitiveOperationsLimiter,
+  validate(changePasswordSchema), 
+  changePassword
+);
 
 module.exports = router;

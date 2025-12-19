@@ -8,6 +8,7 @@ const {
 } = require('../controllers/orderController');
 const { protect, admin } = require('../middleware/auth');
 const { validate, sanitizeInput } = require('../middleware/validation');
+const { apiLimiter, adminLimiter } = require('../middleware/rateLimiter');
 const {
   createOrderSchema,
   updatePaymentSchema,
@@ -18,8 +19,9 @@ const {
 // Apply input sanitization to all routes
 router.use(sanitizeInput);
 
-// Protected routes
+// Protected routes with rate limiting
 router.use(protect);
+router.use(apiLimiter); // Apply API rate limiting to all order routes
 
 router.route('/')
   .post(validate(createOrderSchema), addOrderItems);

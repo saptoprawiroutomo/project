@@ -10,6 +10,7 @@ const {
 } = require('../controllers/userController');
 const { protect, admin } = require('../middleware/auth');
 const { validate, sanitizeInput } = require('../middleware/validation');
+const { adminLimiter } = require('../middleware/rateLimiter');
 const {
   userQuerySchema,
   userIdParamSchema,
@@ -22,6 +23,7 @@ const {
 router.use(sanitizeInput);
 router.use(protect);
 router.use(admin);
+router.use(adminLimiter); // Apply admin rate limiting to all user management routes
 
 // User management routes
 router.route('/')

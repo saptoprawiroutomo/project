@@ -10,6 +10,7 @@ const {
 } = require('../controllers/productController');
 const { protect, admin, seller } = require('../middleware/auth');
 const { validate, sanitizeInput } = require('../middleware/validation');
+const { apiLimiter, adminLimiter } = require('../middleware/rateLimiter');
 const {
   createProductSchema,
   updateProductSchema,
@@ -21,27 +22,37 @@ const {
 // Apply input sanitization to all routes
 router.use(sanitizeInput);
 
-// Public Routes
+// Public Routes with API rate limiting
 router.route('/')
-  .get(validate(productQuerySchema, 'query'), getProducts);
+  .get(
+    apiLimiter,
+    validate(productQuerySchema, 'query'), 
+    getProducts
+  );
 
 router.route('/:id')
-  .get(validate(productIdParamSchema, 'params'), getProductById);
+  .get(
+    apiLimiter,
+    validate(productIdParamSchema, 'params'), 
+    getProductById
+  );
 
-// Protected Routes (Review)
+// Protected Routes (Review) with API rate limiting
 router.route('/:id/reviews')
   .post(
     protect,
+    apiLimiter,
     validate(productIdParamSchema, 'params'),
     validate(createReviewSchema),
     createProductReview
   );
 
-// Seller/Admin Routes (CRUD)
+// Seller/Admin Routes (CRUD) with admin rate limiting
 router.route('/')
   .post(
     protect,
     seller,
+    adminLimiter,
     validate(createProductSchema),
     createProduct
   );
@@ -50,12 +61,14 @@ router.route('/:id')
   .delete(
     protect,
     admin,
+    adminLimiter,
     validate(productIdParamSchema, 'params'),
     deleteProduct
   )
   .put(
     protect,
     seller,
+    adminLimiter,
     validate(productIdParamSchema, 'params'),
     validate(updateProductSchema),
     updateProduct
