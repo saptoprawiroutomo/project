@@ -1,568 +1,388 @@
-const mongoose = require('mongoose');
-const Inventory = require('../models/Inventory');
+const ProductInventory = require('../models/ProductInventory');
+const StockMovement = require('../models/StockMovement');
 const Product = require('../models/Product');
-const { logger } = require('../utils/logger');
+const mongoose = require('mongoose');
 
 class InventoryService {
-  
-  // Initialize inventory for a new product
-  async initializeInventory(productId, sellerId, initialStock = 0, unitCost = 0, performedBy) {
-    const session = await mongoose.startSession();
-    
+  // Initialize inventory for product/variant
+  async initializeInventory(productId, variantId, sellerId, initialStock = 0, sku) {
     try {
-      await session.withTransaction(async () => {
-        // Check if inventory already exists
-        const existingInventory = await Inventory.findOne({ productId }).session(session);
-        if (existingInventory) {
-          throw new Error('Inventory already exists for this product');
-        }
-        
-        // Create new inventory record
-        const inventory = new Inventory({
-          productId,
-          sellerId,
-          totalStock: initialStock,
-          reservedStock: 0,
-          availableStock: initialStock,
-          averageCost: unitCost,
-          lastCost: unitCost,
-          trackingEnabled: true
-        });
-        
-        // Add initial stock movement if stock > 0
-        if (initialStock > 0) {
-          inventory.addMovement(
-            'initial_stock',
-            initialStock,
-            'Initial inventory setup',
-            performedBy,
-            { unitCost }
-          );
-        }
-        
-        await inventory.save({ session });
-        
-        // Update product stock count
-        await Product.findByIdAndUpdate(
-          productId,
-          { countInStock: initialStock },
-          { session }
-        );
-        
-        logger.info('Inventory initialized', {
-          productId,
-          sellerId,
-          initialStock,
-          unitCost
-        });
-        
-        return inventory;
-      });
-      
-      return await Inventory.findOne({ productId }).populate('productId', 'name');
-      
-    } catch (error) {
-      logger.error('Failed to initialize inventory', {
+      const inventory = new ProductInventory({
         productId,
+        variantId,
         sellerId,
-        error: error.message
+        sku,
+        totalStock: initialStock,
+        availableStock: initialStock,
+        reservedStock: 0
       });
-      throw error;
-    } finally {
-      await session.endSession();
+
+      await inventory.save();
+
+      if (initialStock > 0) {
+        await StockMovement.logMovement({
+          inventoryId: inventory._id,
+          productId,
+          variantId,
+          type: 'restock',
+          direction: 'in',
+          quantity: initialStock,
+          stockAfter: {
+            total: initialStock,
+            available: initialStock,
+            reserved: 0
+          },
+          userId: sellerId,
+          reason: 'Initial stock setup'
+        });
+      }
+
+      return inventory;
+    } catch (error) {
+      throw new Error(`Failed to initialize inventory: ${error.message}`);
     }
   }
-  
-  // Add stock (restock, returns, etc.)
-  async addStock(productId, quantity, reason, performedBy, options = {}) {
-    const session = await mongoose.startSession();
-    
+
+  // Check stock availability
+  async checkAvailability(productId, variantId = null, quantity = 1) {
     try {
-      let inventory;
-      
-      await session.withTransaction(async () => {
-        inventory = await Inventory.findOne({ productId }).session(session);
-        if (!inventory) {
-          throw new Error('Inventory not found for this product');
-        }
+      const inventory = await ProductInventory.findOne({
+        productId,
+        variantId,
+        status: 'active'
+      });
+
+      if (!inventory) {
+        return {
+          available: false,
+          stock: 0,
+          message: 'Product not found in inventory'
+        };
+      }
+
+      return {
+        available: inventory.availableStock >= quantity,
+        stock: inventory.availableStock,
+        reserved: inventory.reservedStock,
+        total: inventory.totalStock,
+        message: inventory.availableStock >= quantity ? 'Stock available' : 'Insufficient stock'
+      };
+    } catch (error) {
+      throw new Error(`Stock check failed: ${error.message}`);
+    }
+  }
+
+  // Reserve stock for order (atomic)
+  async reserveStock(items, orderId, userId) {
+    const session = await mongoose.startSession();
+    session.startTransaction();
+
+    try {
+      const reservations = [];
+
+      for (const item of items) {
+        const { productId, variantId, quantity } = item;
         
-        // Add stock movement
-        inventory.addMovement(
-          options.type || 'restock',
+        // Atomic reservation
+        const inventory = await ProductInventory.reserveStock(productId, variantId, quantity);
+        
+        // Log movement
+        await StockMovement.logMovement({
+          inventoryId: inventory._id,
+          productId,
+          variantId,
+          type: 'reservation',
+          direction: 'out',
           quantity,
-          reason,
-          performedBy,
-          options
-        );
-        
-        await inventory.save({ session });
-        
-        // Update product stock count
-        await Product.findByIdAndUpdate(
+          stockAfter: {
+            total: inventory.totalStock,
+            available: inventory.availableStock,
+            reserved: inventory.reservedStock
+          },
+          orderId,
+          userId,
+          reason: `Stock reserved for order ${orderId}`
+        });
+
+        reservations.push({
           productId,
-          { countInStock: inventory.availableStock },
-          { session }
-        );
-      });
-      
-      logger.info('Stock added successfully', {
-        productId,
-        quantity,
-        newTotalStock: inventory.totalStock,
-        newAvailableStock: inventory.availableStock
-      });
-      
-      return inventory;
-      
+          variantId,
+          quantity,
+          inventoryId: inventory._id
+        });
+      }
+
+      await session.commitTransaction();
+      return reservations;
     } catch (error) {
-      logger.error('Failed to add stock', {
-        productId,
-        quantity,
-        error: error.message
-      });
+      await session.abortTransaction();
       throw error;
     } finally {
-      await session.endSession();
+      session.endSession();
     }
   }
-  
-  // Reserve stock for order
-  async reserveStock(productId, orderId, quantity, expiresAt) {
+
+  // Release reserved stock (atomic)
+  async releaseReservation(items, orderId, userId, reason = 'Order cancelled') {
     const session = await mongoose.startSession();
-    
+    session.startTransaction();
+
     try {
-      let inventory;
-      
-      await session.withTransaction(async () => {
-        inventory = await Inventory.findOne({ productId }).session(session);
-        if (!inventory) {
-          throw new Error('Inventory not found for this product');
-        }
+      for (const item of items) {
+        const { productId, variantId, quantity } = item;
         
-        // Reserve stock
-        inventory.reserveStock(orderId, quantity, expiresAt);
-        await inventory.save({ session });
+        const inventory = await ProductInventory.releaseReservation(productId, variantId, quantity);
         
-        // Update product available stock
-        await Product.findByIdAndUpdate(
-          productId,
-          { countInStock: inventory.availableStock },
-          { session }
-        );
-      });
-      
-      logger.info('Stock reserved successfully', {
-        productId,
-        orderId,
-        quantity,
-        newAvailableStock: inventory.availableStock
-      });
-      
-      return inventory;
-      
-    } catch (error) {
-      logger.error('Failed to reserve stock', {
-        productId,
-        orderId,
-        quantity,
-        error: error.message
-      });
-      throw error;
-    } finally {
-      await session.endSession();
-    }
-  }
-  
-  // Release reserved stock (order cancelled)
-  async releaseReservation(productId, orderId, quantity) {
-    const session = await mongoose.startSession();
-    
-    try {
-      let inventory;
-      
-      await session.withTransaction(async () => {
-        inventory = await Inventory.findOne({ productId }).session(session);
-        if (!inventory) {
-          throw new Error('Inventory not found for this product');
-        }
-        
-        // Release reservation
-        inventory.releaseReservation(orderId, quantity);
-        await inventory.save({ session });
-        
-        // Update product available stock
-        await Product.findByIdAndUpdate(
-          productId,
-          { countInStock: inventory.availableStock },
-          { session }
-        );
-      });
-      
-      logger.info('Stock reservation released', {
-        productId,
-        orderId,
-        quantity,
-        newAvailableStock: inventory.availableStock
-      });
-      
-      return inventory;
-      
-    } catch (error) {
-      logger.error('Failed to release reservation', {
-        productId,
-        orderId,
-        quantity,
-        error: error.message
-      });
-      throw error;
-    } finally {
-      await session.endSession();
-    }
-  }
-  
-  // Fulfill reservation (order paid/shipped)
-  async fulfillReservation(productId, orderId, quantity) {
-    const session = await mongoose.startSession();
-    
-    try {
-      let inventory;
-      
-      await session.withTransaction(async () => {
-        inventory = await Inventory.findOne({ productId }).session(session);
-        if (!inventory) {
-          throw new Error('Inventory not found for this product');
-        }
-        
-        // Fulfill reservation
-        inventory.fulfillReservation(orderId, quantity);
-        await inventory.save({ session });
-        
-        // Update product stock count (both total and available reduced)
-        await Product.findByIdAndUpdate(
-          productId,
-          { countInStock: inventory.availableStock },
-          { session }
-        );
-      });
-      
-      logger.info('Stock reservation fulfilled', {
-        productId,
-        orderId,
-        quantity,
-        newTotalStock: inventory.totalStock,
-        newAvailableStock: inventory.availableStock
-      });
-      
-      return inventory;
-      
-    } catch (error) {
-      logger.error('Failed to fulfill reservation', {
-        productId,
-        orderId,
-        quantity,
-        error: error.message
-      });
-      throw error;
-    } finally {
-      await session.endSession();
-    }
-  }
-  
-  // Adjust stock (manual correction)
-  async adjustStock(productId, newQuantity, reason, performedBy) {
-    const session = await mongoose.startSession();
-    
-    try {
-      let inventory;
-      
-      await session.withTransaction(async () => {
-        inventory = await Inventory.findOne({ productId }).session(session);
-        if (!inventory) {
-          throw new Error('Inventory not found for this product');
-        }
-        
-        // Add adjustment movement
-        inventory.addMovement(
-          'adjustment',
-          newQuantity,
-          reason,
-          performedBy
-        );
-        
-        await inventory.save({ session });
-        
-        // Update product stock count
-        await Product.findByIdAndUpdate(
-          productId,
-          { countInStock: inventory.availableStock },
-          { session }
-        );
-      });
-      
-      logger.info('Stock adjusted', {
-        productId,
-        newQuantity,
-        reason,
-        performedBy
-      });
-      
-      return inventory;
-      
-    } catch (error) {
-      logger.error('Failed to adjust stock', {
-        productId,
-        newQuantity,
-        error: error.message
-      });
-      throw error;
-    } finally {
-      await session.endSession();
-    }
-  }
-  
-  // Bulk reserve stock for multiple products in an order
-  async bulkReserveStock(orderItems, orderId, expiresAt) {
-    const session = await mongoose.startSession();
-    
-    try {
-      const results = [];
-      
-      await session.withTransaction(async () => {
-        for (const item of orderItems) {
-          const inventory = await Inventory.findOne({ 
-            productId: item.product 
-          }).session(session);
-          
-          if (!inventory) {
-            throw new Error(`Inventory not found for product ${item.product}`);
-          }
-          
-          // Check availability
-          if (inventory.availableStock < item.qty) {
-            throw new Error(
-              `Insufficient stock for product ${item.name}. ` +
-              `Available: ${inventory.availableStock}, Required: ${item.qty}`
-            );
-          }
-          
-          // Reserve stock
-          inventory.reserveStock(orderId, item.qty, expiresAt);
-          await inventory.save({ session });
-          
-          // Update product stock
-          await Product.findByIdAndUpdate(
-            item.product,
-            { countInStock: inventory.availableStock },
-            { session }
-          );
-          
-          results.push({
-            productId: item.product,
-            reserved: item.qty,
-            availableAfter: inventory.availableStock
+        if (inventory) {
+          await StockMovement.logMovement({
+            inventoryId: inventory._id,
+            productId,
+            variantId,
+            type: 'release',
+            direction: 'in',
+            quantity,
+            stockAfter: {
+              total: inventory.totalStock,
+              available: inventory.availableStock,
+              reserved: inventory.reservedStock
+            },
+            orderId,
+            userId,
+            reason
           });
         }
-      });
-      
-      logger.info('Bulk stock reservation completed', {
-        orderId,
-        itemCount: orderItems.length,
-        results
-      });
-      
-      return results;
-      
+      }
+
+      await session.commitTransaction();
     } catch (error) {
-      logger.error('Bulk stock reservation failed', {
-        orderId,
-        error: error.message
-      });
+      await session.abortTransaction();
       throw error;
     } finally {
-      await session.endSession();
+      session.endSession();
     }
   }
-  
-  // Bulk release reservations for cancelled order
-  async bulkReleaseReservations(orderItems, orderId) {
+
+  // Confirm sale (deduct from total stock)
+  async confirmSale(items, orderId, userId) {
     const session = await mongoose.startSession();
-    
+    session.startTransaction();
+
     try {
-      const results = [];
-      
-      await session.withTransaction(async () => {
-        for (const item of orderItems) {
-          const inventory = await Inventory.findOne({ 
-            productId: item.product 
-          }).session(session);
-          
-          if (inventory) {
-            try {
-              inventory.releaseReservation(orderId, item.qty);
-              await inventory.save({ session });
-              
-              // Update product stock
-              await Product.findByIdAndUpdate(
-                item.product,
-                { countInStock: inventory.availableStock },
-                { session }
-              );
-              
-              results.push({
-                productId: item.product,
-                released: item.qty,
-                availableAfter: inventory.availableStock
-              });
-            } catch (error) {
-              // Log but don't fail the entire operation for individual items
-              logger.warn('Failed to release reservation for item', {
-                productId: item.product,
-                orderId,
-                error: error.message
-              });
-            }
-          }
+      for (const item of items) {
+        const { productId, variantId, quantity } = item;
+        
+        const inventory = await ProductInventory.confirmSale(productId, variantId, quantity);
+        
+        if (!inventory) {
+          throw new Error(`Cannot confirm sale for product ${productId}`);
         }
-      });
-      
-      logger.info('Bulk reservation release completed', {
-        orderId,
-        itemCount: orderItems.length,
-        results
-      });
-      
-      return results;
-      
+
+        await StockMovement.logMovement({
+          inventoryId: inventory._id,
+          productId,
+          variantId,
+          type: 'sale',
+          direction: 'out',
+          quantity,
+          stockAfter: {
+            total: inventory.totalStock,
+            available: inventory.availableStock,
+            reserved: inventory.reservedStock
+          },
+          orderId,
+          userId,
+          reason: `Sale confirmed for order ${orderId}`
+        });
+
+        // Check for low stock alert
+        if (inventory.isLowStock) {
+          await this.triggerLowStockAlert(inventory);
+        }
+      }
+
+      await session.commitTransaction();
     } catch (error) {
-      logger.error('Bulk reservation release failed', {
-        orderId,
-        error: error.message
-      });
+      await session.abortTransaction();
       throw error;
     } finally {
-      await session.endSession();
+      session.endSession();
     }
   }
-  
-  // Clean up expired reservations across all products
-  async cleanupExpiredReservations() {
+
+  // Add stock (restock)
+  async addStock(productId, variantId, quantity, userId, reason = 'Restock', cost = null) {
+    const session = await mongoose.startSession();
+    session.startTransaction();
+
     try {
-      const inventories = await Inventory.find({
-        'activeReservations.status': 'active',
-        'activeReservations.expiresAt': { $lt: new Date() }
+      const inventory = await ProductInventory.addStock(productId, variantId, quantity);
+
+      await StockMovement.logMovement({
+        inventoryId: inventory._id,
+        productId,
+        variantId,
+        type: 'restock',
+        direction: 'in',
+        quantity,
+        stockAfter: {
+          total: inventory.totalStock,
+          available: inventory.availableStock,
+          reserved: inventory.reservedStock
+        },
+        userId,
+        reason,
+        cost
       });
-      
-      let totalCleaned = 0;
-      
-      for (const inventory of inventories) {
-        const released = inventory.cleanupExpiredReservations();
-        if (released > 0) {
-          await inventory.save();
-          
-          // Update product stock
-          await Product.findByIdAndUpdate(
-            inventory.productId,
-            { countInStock: inventory.availableStock }
-          );
-          
-          totalCleaned += released;
-        }
-      }
-      
-      if (totalCleaned > 0) {
-        logger.info('Expired reservations cleaned up', {
-          totalCleaned,
-          inventoriesAffected: inventories.length
-        });
-      }
-      
-      return totalCleaned;
-      
+
+      await session.commitTransaction();
+      return inventory;
     } catch (error) {
-      logger.error('Failed to cleanup expired reservations', {
-        error: error.message
-      });
+      await session.abortTransaction();
       throw error;
+    } finally {
+      session.endSession();
     }
   }
-  
-  // Get low stock alerts for seller
-  async getLowStockAlerts(sellerId) {
+
+  // Get low stock items
+  async getLowStockItems(sellerId) {
     try {
-      const lowStockItems = await Inventory.getLowStockItems(sellerId);
-      const outOfStockItems = await Inventory.getOutOfStockItems(sellerId);
-      
-      return {
-        lowStock: lowStockItems,
-        outOfStock: outOfStockItems,
-        totalAlerts: lowStockItems.length + outOfStockItems.length
-      };
-      
-    } catch (error) {
-      logger.error('Failed to get low stock alerts', {
+      return await ProductInventory.find({
         sellerId,
-        error: error.message
-      });
-      throw error;
+        status: 'active',
+        isLowStock: true
+      }).populate('productId', 'name sku images');
+    } catch (error) {
+      throw new Error(`Failed to get low stock items: ${error.message}`);
     }
   }
-  
-  // Get inventory summary for seller
-  async getInventorySummary(sellerId) {
+
+  // Get inventory analytics
+  async getAnalytics(sellerId, startDate, endDate) {
     try {
-      const summary = await Inventory.aggregate([
-        { $match: { sellerId: new mongoose.Types.ObjectId(sellerId) } },
+      const matchStage = { sellerId, status: 'active' };
+
+      const analytics = await ProductInventory.aggregate([
+        { $match: matchStage },
         {
           $group: {
             _id: null,
             totalProducts: { $sum: 1 },
             totalStock: { $sum: '$totalStock' },
-            totalReserved: { $sum: '$reservedStock' },
-            totalAvailable: { $sum: '$availableStock' },
-            totalValue: { $sum: '$totalValue' },
-            lowStockCount: {
-              $sum: { $cond: ['$isLowStock', 1, 0] }
-            },
-            outOfStockCount: {
-              $sum: { $cond: ['$isOutOfStock', 1, 0] }
-            }
+            availableStock: { $sum: '$availableStock' },
+            reservedStock: { $sum: '$reservedStock' },
+            lowStockCount: { $sum: { $cond: ['$isLowStock', 1, 0] } }
           }
         }
       ]);
-      
-      return summary[0] || {
-        totalProducts: 0,
-        totalStock: 0,
-        totalReserved: 0,
-        totalAvailable: 0,
-        totalValue: 0,
-        lowStockCount: 0,
-        outOfStockCount: 0
+
+      // Get movement analytics
+      const movementAnalytics = await StockMovement.aggregate([
+        {
+          $match: {
+            userId: new mongoose.Types.ObjectId(sellerId),
+            createdAt: {
+              $gte: new Date(startDate),
+              $lte: new Date(endDate)
+            }
+          }
+        },
+        {
+          $group: {
+            _id: '$type',
+            count: { $sum: 1 },
+            totalQuantity: { $sum: '$quantity' }
+          }
+        }
+      ]);
+
+      return {
+        inventory: analytics[0] || {
+          totalProducts: 0,
+          totalStock: 0,
+          availableStock: 0,
+          reservedStock: 0,
+          lowStockCount: 0
+        },
+        movements: movementAnalytics
       };
-      
     } catch (error) {
-      logger.error('Failed to get inventory summary', {
-        sellerId,
-        error: error.message
-      });
-      throw error;
+      throw new Error(`Failed to get analytics: ${error.message}`);
     }
   }
-}
 
-// Schedule cleanup of expired reservations (run every hour)
-if (process.env.NODE_ENV === 'production') {
-  const inventoryService = new InventoryService();
-  
-  setInterval(async () => {
+  // Trigger low stock alert
+  async triggerLowStockAlert(inventory) {
+    console.log(`Low stock alert for product ${inventory.productId}: ${inventory.availableStock} remaining (threshold: ${inventory.lowStockThreshold})`);
+    // TODO: Implement email/notification system
+  }
+
+  // Get movement history
+  async getMovementHistory(filter, options = {}) {
     try {
-      await inventoryService.cleanupExpiredReservations();
+      return await StockMovement.getHistory(filter, options);
     } catch (error) {
-      logger.error('Scheduled reservation cleanup failed', {
-        error: error.message
-      });
+      throw new Error(`Failed to get movement history: ${error.message}`);
     }
-  }, 60 * 60 * 1000); // 1 hour
+  }
+
+  // Bulk stock adjustment
+  async bulkAdjustStock(adjustments, userId, reason = 'Bulk adjustment') {
+    const session = await mongoose.startSession();
+    session.startTransaction();
+
+    try {
+      const results = [];
+
+      for (const adj of adjustments) {
+        const { productId, variantId, quantity, type = 'adjustment' } = adj;
+        
+        const inventory = await ProductInventory.findOne({ productId, variantId });
+        if (!inventory) continue;
+
+        const direction = quantity > 0 ? 'in' : 'out';
+        const absQuantity = Math.abs(quantity);
+
+        await ProductInventory.findByIdAndUpdate(
+          inventory._id,
+          {
+            $inc: { 
+              totalStock: quantity,
+              availableStock: quantity
+            }
+          }
+        );
+
+        const updatedInventory = await ProductInventory.findById(inventory._id);
+
+        await StockMovement.logMovement({
+          inventoryId: inventory._id,
+          productId,
+          variantId,
+          type,
+          direction,
+          quantity: absQuantity,
+          stockAfter: {
+            total: updatedInventory.totalStock,
+            available: updatedInventory.availableStock,
+            reserved: updatedInventory.reservedStock
+          },
+          userId,
+          reason
+        });
+
+        results.push(updatedInventory);
+      }
+
+      await session.commitTransaction();
+      return results;
+    } catch (error) {
+      await session.abortTransaction();
+      throw error;
+    } finally {
+      session.endSession();
+    }
+  }
 }
 
 module.exports = new InventoryService();

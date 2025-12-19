@@ -4,6 +4,7 @@ const Order = require('../models/Order');
 const Payment = require('../models/Payment');
 const User = require('../models/User');
 const midtransService = require('../services/midtransService');
+const inventoryService = require('../services/inventoryService');
 const { logger } = require('../utils/logger');
 const { logSecurityEvent } = require('../utils/securityLogger');
 
@@ -382,6 +383,29 @@ const getPaymentMethods = asyncHandler(async (req, res) => {
 const updateOrderOnPaymentSuccess = async (payment) => {
   const order = await Order.findById(payment.orderId);
   if (order && order.status === 'payment_pending') {
+    // Confirm sale in inventory (deduct from total stock)
+    try {
+      const inventoryItems = order.orderItems.map(item => ({
+        productId: item.product,
+        variantId: item.variantId || null,
+        quantity: item.qty
+      }));
+      
+      await inventoryService.confirmSale(inventoryItems, order._id, order.user);
+      
+      logger.info('Inventory sale confirmed for order', {
+        orderId: order._id,
+        paymentId: payment.paymentId
+      });
+    } catch (error) {
+      logger.error('Failed to confirm inventory sale', {
+        orderId: order._id,
+        paymentId: payment.paymentId,
+        error: error.message
+      });
+      // Continue with order update even if inventory fails
+    }
+
     order.changeStatus('paid', null, 'Payment completed successfully');
     order.isPaid = true;
     order.paidAt = new Date();

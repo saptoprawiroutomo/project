@@ -117,8 +117,13 @@ const addOrderItems = asyncHandler(async (req, res) => {
 
   // Reserve inventory for order items using inventory service
   try {
-    const reservationExpiry = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
-    await inventoryService.bulkReserveStock(enrichedOrderItems, createdOrder._id, reservationExpiry);
+    const inventoryItems = enrichedOrderItems.map(item => ({
+      productId: item.product,
+      variantId: item.variantId || null,
+      quantity: item.qty
+    }));
+    
+    await inventoryService.reserveStock(inventoryItems, createdOrder._id, req.user._id);
   } catch (error) {
     // Rollback order creation if inventory reservation fails
     await Order.findByIdAndDelete(createdOrder._id);
@@ -448,7 +453,13 @@ const cancelOrder = asyncHandler(async (req, res) => {
 
   // Release inventory reservations using inventory service
   try {
-    await inventoryService.bulkReleaseReservations(order.orderItems, order._id);
+    const inventoryItems = order.orderItems.map(item => ({
+      productId: item.product,
+      variantId: item.variantId || null,
+      quantity: item.qty
+    }));
+    
+    await inventoryService.releaseReservation(inventoryItems, order._id, req.user._id, reason || 'Order cancelled');
   } catch (error) {
     logger.warn('Failed to release inventory reservations during cancellation', {
       orderId: order._id,

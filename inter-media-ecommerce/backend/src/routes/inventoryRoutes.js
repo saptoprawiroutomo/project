@@ -2,109 +2,136 @@ const express = require('express');
 const router = express.Router();
 const {
   getInventory,
-  getInventorySummary,
-  getLowStockAlerts,
+  getInventoryById,
+  initializeInventory,
   addStock,
-  adjustStock,
-  getStockMovements,
+  checkAvailability,
+  getLowStockItems,
+  getAnalytics,
+  getMovementHistory,
   updateInventorySettings,
-  getInventoryReport,
-  initializeInventory
+  bulkAdjustStock
 } = require('../controllers/inventoryController');
 const { protect, seller, admin } = require('../middleware/auth');
 const { validate, sanitizeInput } = require('../middleware/validation');
 const { apiLimiter, adminLimiter } = require('../middleware/rateLimiter');
 const { customJoi, commonPatterns } = require('../middleware/validation');
 
-// Apply input sanitization and authentication
+// Apply input sanitization
 router.use(sanitizeInput);
-router.use(protect);
-router.use(seller); // Require seller or admin role
-router.use(apiLimiter);
 
 // Validation schemas
-const addStockSchema = customJoi.object({
-  quantity: commonPatterns.quantity.required().min(1),
-  reason: commonPatterns.text.required().max(500),
-  unitCost: commonPatterns.price.optional(),
-  type: customJoi.string().valid('restock', 'return', 'transfer_in', 'adjustment').default('restock')
-});
-
-const adjustStockSchema = customJoi.object({
-  quantity: commonPatterns.quantity.required().min(0),
-  reason: commonPatterns.text.required().max(500)
-});
-
-const inventorySettingsSchema = customJoi.object({
-  lowStockThreshold: commonPatterns.quantity.optional().min(0),
-  reorderPoint: commonPatterns.quantity.optional().min(0),
-  reorderQuantity: commonPatterns.quantity.optional().min(1),
-  trackingEnabled: customJoi.boolean().optional(),
-  allowNegativeStock: customJoi.boolean().optional()
-});
-
 const initializeInventorySchema = customJoi.object({
   productId: commonPatterns.objectId.required(),
-  initialStock: commonPatterns.quantity.default(0).min(0),
-  unitCost: commonPatterns.price.default(0).min(0)
+  variantId: customJoi.string().optional().allow(null),
+  initialStock: customJoi.number().integer().min(0).default(0),
+  sku: customJoi.string().required().max(50),
+  lowStockThreshold: customJoi.number().integer().min(0).default(10)
+});
+
+const addStockSchema = customJoi.object({
+  quantity: customJoi.number().integer().min(1).required(),
+  reason: commonPatterns.text.required().max(500),
+  cost: customJoi.number().min(0).optional()
+});
+
+const checkAvailabilitySchema = customJoi.object({
+  productId: commonPatterns.objectId.required(),
+  variantId: customJoi.string().optional().allow(null),
+  quantity: customJoi.number().integer().min(1).default(1)
 });
 
 const inventoryQuerySchema = customJoi.object({
   page: customJoi.number().integer().min(1).default(1),
   limit: customJoi.number().integer().min(1).max(100).default(20),
-  sort: customJoi.string().valid('totalStock', 'availableStock', 'lastMovement', '-totalStock', '-availableStock', '-lastMovement').default('-lastMovement'),
-  status: customJoi.string().valid('low_stock', 'out_of_stock').optional(),
-  search: commonPatterns.text.max(100).optional()
+  status: customJoi.string().valid('active', 'inactive', 'discontinued').optional(),
+  lowStock: customJoi.boolean().optional()
 });
 
-const reportQuerySchema = customJoi.object({
-  startDate: customJoi.date().optional(),
-  endDate: customJoi.date().optional(),
-  type: customJoi.string().valid('restock', 'sale', 'reservation', 'release', 'adjustment', 'damage', 'return').optional()
+const updateSettingsSchema = customJoi.object({
+  lowStockThreshold: customJoi.number().integer().min(0).optional(),
+  reorderPoint: customJoi.number().integer().min(0).optional(),
+  status: customJoi.string().valid('active', 'inactive', 'discontinued').optional()
 });
 
-// Inventory management routes
+const bulkAdjustSchema = customJoi.object({
+  adjustments: customJoi.array().items(
+    customJoi.object({
+      productId: commonPatterns.objectId.required(),
+      variantId: customJoi.string().optional().allow(null),
+      quantity: customJoi.number().integer().required(), // Can be negative
+      type: customJoi.string().valid('adjustment', 'damage', 'return', 'transfer').default('adjustment')
+    })
+  ).min(1).max(100).required(),
+  reason: commonPatterns.text.required().max(500)
+});
+
+// Public routes (for checking availability)
+router.post('/check-availability',
+  apiLimiter,
+  validate(checkAvailabilitySchema),
+  checkAvailability
+);
+
+// Protected routes
+router.use(protect);
+
+// Seller routes
+router.use(seller);
+
 router.route('/')
   .get(validate(inventoryQuerySchema, 'query'), getInventory);
-
-router.route('/summary')
-  .get(getInventorySummary);
-
-router.route('/alerts')
-  .get(getLowStockAlerts);
-
-router.route('/report')
-  .get(validate(reportQuerySchema, 'query'), getInventoryReport);
 
 router.route('/initialize')
   .post(validate(initializeInventorySchema), initializeInventory);
 
-// Product-specific inventory routes
-router.route('/:productId/add-stock')
+router.route('/low-stock')
+  .get(getLowStockItems);
+
+router.route('/analytics')
+  .get(
+    validate({
+      startDate: customJoi.date().optional(),
+      endDate: customJoi.date().optional()
+    }, 'query'),
+    getAnalytics
+  );
+
+router.route('/bulk-adjust')
+  .post(validate(bulkAdjustSchema), bulkAdjustStock);
+
+// Individual inventory item routes
+router.route('/:id')
+  .get(
+    validate({ id: commonPatterns.objectId.required() }, 'params'),
+    getInventoryById
+  );
+
+router.route('/:id/add-stock')
   .post(
-    validate(commonPatterns.objectId.required(), 'params'),
+    validate({ id: commonPatterns.objectId.required() }, 'params'),
     validate(addStockSchema),
     addStock
   );
 
-router.route('/:productId/adjust')
-  .put(
-    validate(commonPatterns.objectId.required(), 'params'),
-    validate(adjustStockSchema),
-    adjustStock
-  );
-
-router.route('/:productId/movements')
+router.route('/:id/movements')
   .get(
-    validate(commonPatterns.objectId.required(), 'params'),
-    validate(inventoryQuerySchema, 'query'),
-    getStockMovements
+    validate({ id: commonPatterns.objectId.required() }, 'params'),
+    validate({
+      page: customJoi.number().integer().min(1).default(1),
+      limit: customJoi.number().integer().min(1).max(100).default(20),
+      type: customJoi.string().valid(
+        'restock', 'sale', 'reservation', 'release', 
+        'adjustment', 'damage', 'return', 'transfer'
+      ).optional()
+    }, 'query'),
+    getMovementHistory
   );
 
-router.route('/:productId/settings')
+router.route('/:id/settings')
   .put(
-    validate(commonPatterns.objectId.required(), 'params'),
-    validate(inventorySettingsSchema),
+    validate({ id: commonPatterns.objectId.required() }, 'params'),
+    validate(updateSettingsSchema),
     updateInventorySettings
   );
 
